@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Venus Thermal Tune</title>
+<style>
+:root{color-scheme:dark}
+body{font-family:system-ui,-apple-system,sans-serif;background:#121218;color:#e8e8f0;margin:0;padding:16px}
+h2{margin:0 0 4px;font-size:20px}
+.sub{color:#8a8aa0;font-size:12px;margin-bottom:16px}
+.card{background:#1c1c26;border-radius:12px;padding:14px;margin-bottom:12px}
+.row{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #262636}
+.row:last-child{border-bottom:none}
+.val{font-weight:600;color:#7ee787}
+label{display:block;margin:10px 0 4px;color:#a0a0b8;font-size:13px}
+input[type=number]{width:100%;box-sizing:border-box;background:#262636;border:1px solid #3a3a4e;color:#e8e8f0;border-radius:8px;padding:10px;font-size:16px}
+.chk{display:flex;align-items:center;gap:8px;margin:10px 0}
+.chk input{width:18px;height:18px}
+button{width:100%;padding:12px;border:none;border-radius:10px;font-size:15px;font-weight:600;margin-top:10px}
+.b1{background:#3b6cf0;color:#fff}
+.b2{background:#2a2a3a;color:#c0c0d8}
+pre{background:#0c0c12;border-radius:10px;padding:10px;font-size:11px;max-height:220px;overflow:auto;color:#9a9ab0;white-space:pre-wrap;word-break:break-all}
+.warn{color:#f0a040;font-size:12px;line-height:1.5}
+</style>
+</head>
+<body>
+<h2>Venus Thermal Tune</h2>
+<div class="sub">低于阈值时把充电档位压回 <code>FORCE_LEVEL</code>，达到阈值交回系统 HAL</div>
+
+<div class="card">
+  <div class="row"><span>电池温度</span><span class="val" id="temp">-</span></div>
+  <div class="row"><span>当前档位</span><span class="val" id="level">-</span></div>
+  <div class="row"><span>服务 PID</span><span class="val" id="pid">-</span></div>
+</div>
+
+<div class="card">
+  <div class="chk"><input type="checkbox" id="enabled"><label style="margin:0">启用模块</label></div>
+  <label>温度阈值 (°C)</label><input type="number" id="maxTemp" min="30" max="50" step="1">
+  <label>强制档位 (0=最大电流)</label><input type="number" id="forceLevel" min="0" max="15" step="1">
+  <label>轮询间隔 (秒)</label><input type="number" id="interval" min="1" max="10" step="1">
+  <button class="b1" onclick="save()">保存并重启服务</button>
+  <button class="b2" onclick="restart()">仅重启服务</button>
+</div>
+
+<div class="card">
+  <div class="warn">⚠️ 高温大电流会加速电池老化；阈值建议 ≤ 44。充电 IC 硬件保护无法绕过。</div>
+</div>
+
+<div class="card"><pre id="log">加载中…</pre></div>
+
+<script>
+const MOD='/data/adb/modules/thermal-tune';
+function execRaw(cmd){
+  return new Promise(resolve=>{
+    let name='cb_'+Date.now()+'_'+Math.floor(Math.random()*1e6);
+    window[name]=(errno,stdout,stderr)=>{delete window[name];resolve({errno,stdout:stdout||'',stderr:stderr||''});};
+    try{ if(window.ksu&&window.ksu.exec){ksu.exec(cmd,'{}',name);} else {delete window[name];resolve({errno:-1,stdout:'',stderr:'no ksu bridge'});} }
+    catch(e){delete window[name];resolve({errno:-1,stdout:'',stderr:String(e)});}
+  });
+}
+async function exec(cmd){const r=await execRaw(cmd);return r.stdout.trim()||r.stderr.trim();}
+async function load(){
+  document.getElementById('temp').textContent = await exec('t=$(cat /sys/class/power_supply/battery/temp 2>/dev/null); [ -n "$t" ] && echo "$((t/10))°C" || echo -');
+  document.getElementById('level').textContent = await exec('cat /sys/class/power_supply/battery/charge_control_limit 2>/dev/null');
+  const pid = await exec('cat '+MOD+'/service.pid 2>/dev/null');
+  const alive = pid ? await exec('kill -0 '+pid+' 2>/dev/null && echo alive || echo dead') : 'dead';
+  document.getElementById('pid').textContent = pid ? (pid+' ('+alive+')') : '-';
+  const cfg = await exec('cat '+MOD+'/config.sh 2>/dev/null');
+  const g=k=>{const m=cfg.match(new RegExp('^'+k+'=(.*)$','m'));return m?m[1].trim():'';};
+  document.getElementById('enabled').checked = g('ENABLED')==='1';
+  document.getElementById('maxTemp').value = g('MAX_TEMP')||42;
+  document.getElementById('forceLevel').value = g('FORCE_LEVEL')||0;
+  document.getElementById('interval').value = g('INTERVAL')||1;
+  document.getElementById('log').textContent = await exec('tail -n 40 '+MOD+'/thermal-tune.log 2>/dev/null') || '(无日志)';
+}
+async function writeCfg(){
+  const en=document.getElementById('enabled').checked?'1':'0';
+  const mt=document.getElementById('maxTemp').value|0;
+  const fl=document.getElementById('forceLevel').value|0;
+  const iv=document.getElementById('interval').value|0;
+  await exec(`sed -i "s/^ENABLED=.*/ENABLED=${en}/" ${MOD}/config.sh`);
+  await exec(`sed -i "s/^MAX_TEMP=.*/MAX_TEMP=${mt}/" ${MOD}/config.sh`);
+  await exec(`sed -i "s/^FORCE_LEVEL=.*/FORCE_LEVEL=${fl}/" ${MOD}/config.sh`);
+  await exec(`sed -i "s/^INTERVAL=.*/INTERVAL=${iv}/" ${MOD}/config.sh`);
+}
+async function restart(){
+  await exec(`p=$(cat ${MOD}/service.pid 2>/dev/null); [ -n "$p" ] && kill $p 2>/dev/null; sleep 1; nohup sh ${MOD}/service.sh >/dev/null 2>&1 &`);
+  setTimeout(load,1500);
+}
+async function save(){ await writeCfg(); await restart(); }
+load(); setInterval(load, 5000);
+</script>
+</body>
+</html>
